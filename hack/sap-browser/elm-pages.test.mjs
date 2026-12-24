@@ -1546,6 +1546,51 @@ test('remove_types_node_name', async () => {
   } finally { await page.close(); }
 });
 
+test('remove_edge_node_handles_placeholder_and_initially_disabled_button', async () => {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(3000);
+  try {
+    await page.setContent(`
+      <button id="remove-header">Remove</button>
+      <div id="confirm-dialog" class="sapMDialog" role="dialog" style="display: none">
+        <h2>Remove Edge Node</h2>
+        <p>Edge Node <strong>hcp-eli-mixed-node-pr178-2</strong> will be removed from the Edge Lifecycle Management user interface.</p>
+        <div>
+          <label><input type="radio" name="mode" checked> Complete Removal (Default)</label>
+          <label><input type="radio" name="mode"> Cloud Only Removal</label>
+        </div>
+        <div>
+          <span>Edge Node Name: *</span>
+          <input id="node-name" placeholder="Enter Edge Node name">
+        </div>
+        <button id="remove-btn" disabled>Remove</button>
+        <button id="cancel-btn">Cancel</button>
+      </div>
+      <table id="nodes" role="grid" aria-label="All Edge Nodes" hidden><tbody><tr><td>other-node</td></tr></tbody></table>
+      <output id="removed">false</output>
+      <script>
+        const input = document.getElementById('node-name');
+        const btn = document.getElementById('remove-btn');
+        document.getElementById('remove-header').onclick = () => {
+          document.getElementById('confirm-dialog').style.display = 'block';
+        };
+        input.onblur = () => {
+          btn.disabled = input.value !== 'hcp-eli-mixed-node-pr178-2';
+        };
+        btn.onclick = () => {
+          document.getElementById('removed').textContent = 'true';
+          document.getElementById('confirm-dialog').style.display = 'none';
+          document.getElementById('nodes').hidden = false;
+        };
+      </script>
+    `);
+
+    await elmPages.removeEdgeNode(page, { clusterName: 'hcp-eli-mixed-node-pr178-2' });
+    assert.equal(await page.locator('#node-name').inputValue(), 'hcp-eli-mixed-node-pr178-2');
+    assert.equal(await page.locator('#removed').innerText(), 'true');
+  } finally { await page.close(); }
+});
+
 test('elm_cli_download_saved', async () => {
   const page = await browser.newPage();
   page.setDefaultTimeout(3000);
@@ -2408,6 +2453,8 @@ test('upgrade_skips_when_auto_spec_has_no_matching_or_higher_version', async () 
 });
 
 test('deploy_ui5_combobox_and_inline_step1_properties', () => deployUi5('Other', 'nfs-rwx'));
+test('deploy_ui5_sets_cloud_connector_virtual_host_when_configured', () => deployUi5('Other', 'nfs-rwx', undefined, 'integration-cell-api-1:8080'));
+test('deploy_ui5_switches_away_from_incompatible_preselected_version', () => deployUi5('Other', 'nfs-rwx', 'incompatible-version'));
 test('deploy_rosa_internal_without_shared_storage', () => deployUi5('AWS', ''));
 test('deploy_aro_internal_with_shared_storage', () => deployUi5('Azure', 'azurefile-csi'));
 
@@ -2417,7 +2464,7 @@ test('ROSA retries with keyboard input when UI5 drops bulk input', () => deployU
 test('ROSA refills lost values when Next Step leaves Solution Information open', () => deployUi5('AWS', '', 'reject'));
 test('ROSA stops before advancing if UI5 repeatedly clears the key alias', () => deployUi5('AWS', '', 'clear'));
 
-async function deployUi5(provider, storageClass, resetMode) {
+async function deployUi5(provider, storageClass, resetMode, cloudConnectorVirtualHost = '') {
   const internal = provider !== 'Other';
   const page = await browser.newPage();
   page.setDefaultTimeout(3000);
@@ -2458,6 +2505,8 @@ async function deployUi5(provider, storageClass, resetMode) {
           <label>Default Virtual Host Key Alias<input id="key-alias"></label>
           <div class="sapUiFormResGridLbl"><label><bdi>Enable Default Virtual Host HTTP</bdi></label></div>
           <div class="sapUiFormResGridEl"><div id="http-enable" role="checkbox" aria-checked="false" class="sapMCb"></div></div>
+          <div class="sapUiFormResGridLbl"><label><bdi>Cloud Connector Virtual Host:</bdi></label></div>
+          <div class="sapUiFormResGridEl"><input id="cloud-connector-vhost"></div>
         </div>
         <button id="step1-next">Next Step</button>
       </section>
@@ -2681,7 +2730,28 @@ async function deployUi5(provider, storageClass, resetMode) {
         document.querySelector('#shared-fs').click();
       });
     }
-    if (resetMode) {
+    if (resetMode === 'incompatible-version') {
+      await page.evaluate(() => {
+        const next = document.querySelector('#step1-next');
+        const props = document.querySelector('#solution-properties-section');
+        next.style.display = 'none';
+        const banner = document.createElement('div');
+        banner.id = 'props-error';
+        banner.textContent = 'The solution properties cannot be displayed. For more information, please see the error message below.';
+        props.after(banner);
+        const dates = { '8.50.1': '2026-12-10', '8.49.19': '2026-12-02', '8.49.18': '2026-11-11' };
+        document.querySelectorAll('#versions-popover li').forEach(li => {
+          const ver = li.textContent.trim();
+          if (dates[ver]) li.textContent = `${ver} ${dates[ver]}`;
+          li.addEventListener('click', () => {
+            if (!li.textContent.trim().startsWith('8.50.1')) {
+              banner.remove();
+              next.style.display = '';
+            }
+          });
+        });
+      });
+    } else if (resetMode) {
       await page.evaluate(mode => {
         const namespaces = document.querySelector('#namespaces-section');
         const properties = document.querySelector('#solution-properties-section');
@@ -2745,6 +2815,7 @@ async function deployUi5(provider, storageClass, resetMode) {
         namespaces: { main: 'edge-icell', secrets: 'edge-icell-secrets', ela: 'edge-icell-ela', services: 'edge-icell-services', gateways: 'istio-gateways' },
         virtualHost: 'eic.apps.rosa.example-pr123.fake.p3.openshiftapps.com',
         keyAlias: 'slv-ic',
+        ...(cloudConnectorVirtualHost && { cloudConnectorVirtualHost }),
         sharedFsStorageClass: storageClass,
         loadBalancerProvider: provider,
         servicesDeployment: 'pr-176-eic-services',
@@ -2765,17 +2836,18 @@ async function deployUi5(provider, storageClass, resetMode) {
       return;
     }
     const resolved = await deploy();
-    if (resetMode) {
+    if (resetMode && resetMode !== 'incompatible-version') {
       assert.equal(logs.filter(line => line.includes('Re-entering')).length, resetMode === 'commit' ? 0 : 1);
       assert.equal(await page.locator('#step1-next').getAttribute('data-clicks'), resetMode === 'reject' ? '2' : '1');
-      assert.ok(logs.every(line => !line.includes(cell.eic.virtualHost) && !line.includes(cell.eic.keyAlias)));
+      assert.ok(logs.every(line => !line.includes(cell.eic.virtualHost) && !line.includes(cell.eic.keyAlias) && (!cloudConnectorVirtualHost || !line.includes(cloudConnectorVirtualHost))));
     }
     assert.deepEqual(resolved, { installVersion: '8.49.18', upgradeVersion: '8.49.19' });
-    assert.equal(await page.locator('#version-clicked').innerText(), '8.49.18');
+    assert.equal(await page.locator('#version-clicked').innerText(), resetMode === 'incompatible-version' ? '8.49.18 2026-11-11' : '8.49.18');
     assert.equal(await page.locator('#deployment-name').inputValue(), 'pr-176-eic');
     assert.equal(await page.locator('#main-ns').inputValue(), 'edge-icell');
     assert.equal(await page.locator('#vhost').inputValue(), cell.eic.virtualHost);
     assert.equal(await page.locator('#key-alias').inputValue(), 'slv-ic');
+    assert.equal(await page.locator('#cloud-connector-vhost').inputValue(), cloudConnectorVirtualHost);
     assert.equal(await page.locator('#shared-fs').getAttribute('aria-checked'), String(Boolean(storageClass)));
     assert.equal(await page.locator('#http-enable').getAttribute('aria-checked'), 'false');
     assert.equal(await page.locator('#storage-class').inputValue(), storageClass);
@@ -3074,6 +3146,26 @@ test('Running is the object status, even with an inline last operation column', 
       assert.deepEqual(await elmPages.eicDeploymentStatus(page, { deployment: 'sample-eic' }),
         { operation, status: 'Running', version: '8.49.18' });
     }
+  } finally { await page.close(); }
+});
+
+test('Running is accepted when it is the explicit Last Operation Status or inline column', async () => {
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`
+      <table role="grid" aria-label="All Deployments"><tbody>
+        <tr><td>pr-178-eic-1</td><td>8.49.19</td></tr>
+        <tr class="sapMListTblSubRow"><td><div>Last Operation Status:</div><div>Running</div></td></tr>
+      </tbody></table>`);
+    assert.deepEqual(await elmPages.eicDeploymentStatus(page, { deployment: 'pr-178-eic-1' }),
+      { operation: 'Running', status: 'Running', version: '8.49.19' });
+
+    await page.setContent(`
+      <table role="grid" aria-label="All Deployments"><tbody>
+        <tr><td>pr-178-eic-1</td><td>8.49.19</td><td>Running</td></tr>
+      </tbody></table>`);
+    assert.deepEqual(await elmPages.eicDeploymentStatus(page, { deployment: 'pr-178-eic-1' }),
+      { operation: 'Running', status: 'Running', version: '8.49.19' });
   } finally { await page.close(); }
 });
 

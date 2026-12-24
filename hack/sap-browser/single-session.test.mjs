@@ -906,3 +906,159 @@ test('ROSA and ARO HCP login notifications use the correct platform without a co
     assert.doesNotMatch(messages[0], /<@/);
   }
 }));
+
+test('hcp_mixed_chained_session_records_per_node_ownership_and_auto_approves_test_gates', async () => folderTest(async (directory) => {
+  const cluster = createFakeCluster({
+    'approval-elm-eic-iflow-deployed': null,
+    'approval-second-test-round': null,
+    'approval-route-test-round': null,
+    'approval-teardown': 'True',
+  });
+  const run = cluster.resources.get('pipelinerun/hcp-run-1');
+  run.spec.pipelineRef.name = 'hcp-ossm3-mixed-edge-node-validation-pipeline';
+  cluster.resources.delete('secret/edgelm-kubeconfig-generated-hcp-c1');
+  cluster.resources.set('secret/edgelm-kubeconfig-generated-hcp-c1-1', secret({ kubeconfig: 'kc-1' }));
+  cluster.resources.set('secret/edgelm-kubeconfig-generated-hcp-c1-2', secret({ kubeconfig: 'kc-2' }));
+  for (const suffix of ['-eic-1', '-eic-2', '-eic-3']) {
+    cluster.resources.set(`secret/eic-credentials-hcp-hcp-c1${suffix}`, cluster.resources.get('secret/eic-credentials-hcp-hcp-c1'));
+  }
+
+  const approverName = 'system:serviceaccount:sap-edge-ci:hcp-sap-browser-runner';
+  for (const gate of ['approval-elm-eic-iflow-deployed', 'approval-second-test-round', 'approval-route-test-round']) {
+    cluster.resources.set(`approvaltask/cr-${gate}`, {
+      spec: { approvers: [{ name: 'mjiao', input: 'pending' }, { name: approverName, input: 'pending' }] },
+    });
+  }
+
+  const approvedGates = [];
+  let seenDeployNodes;
+  let seenTeardownRead = {};
+  const h = harness({
+    cluster,
+    flows: {
+      async deploy(ctx) {
+        seenDeployNodes = ctx.nodes.map((n) => [n.name, n.mainNamespace, n.elmComponent]);
+        await ctx.loadCells();
+        for (const n of ctx.nodes) {
+          await ctx.recordNode({ name: n.name, elmId: n.name.endsWith('-1') ? '101' : '102' });
+        }
+        return 'deployed';
+      },
+      async teardown(ctx) {
+        for (const n of ctx.nodes) {
+          seenTeardownRead[n.name] = await ctx.readNodeRecord(n.name);
+        }
+        return 'edge-node-deleted';
+      },
+    },
+  });
+  h.deps.client.patch = async (kind, name) => {
+    assert.equal(kind, 'approvaltask');
+    const gate = name.replace(/^cr-/, '');
+    approvedGates.push(gate);
+    cluster.setGate(gate, 'True');
+    return {};
+  };
+
+  const outcome = await main(environment(directory, {
+    SAP_BROWSER_PLATFORM: 'hcp-mixed',
+    CELL_COUNT: '3',
+    SAP_EIC_UPGRADE_VERSION: '8.49.1',
+    SAP_BROWSER_AUTO_APPROVE: 'true',
+  }), h.deps);
+
+  assert.equal(outcome, 'edge-node-deleted');
+  assert.deepEqual(seenDeployNodes, [
+    ['hcp-c1-1', 'edgelm-1', 'elm-1'],
+    ['hcp-c1-2', 'edgelm-2', 'elm-2'],
+  ]);
+  assert.deepEqual(
+    JSON.parse(h.s3.objects.get('restricted-resources/hcp-c1/.browser/edge-node-hcp-c1-1.json')),
+    { name: 'hcp-c1-1', elmId: '101' },
+  );
+  assert.deepEqual(
+    JSON.parse(h.s3.objects.get('restricted-resources/hcp-c1/.browser/edge-node-hcp-c1-2.json')),
+    { name: 'hcp-c1-2', elmId: '102' },
+  );
+  assert.deepEqual(seenTeardownRead, {
+    'hcp-c1-1': { name: 'hcp-c1-1', elmId: '101' },
+    'hcp-c1-2': { name: 'hcp-c1-2', elmId: '102' },
+  });
+  assert.deepEqual(approvedGates, [
+    'approval-elm-eic-iflow-deployed',
+    'approval-second-test-round',
+    'approval-route-test-round',
+  ]);
+}));
+
+test('chained_runs_post_test_diagnostics_when_teardown_pending_and_skips_duplicate_on_approve', async () => folderTest(async (directory) => {
+  const cluster = createFakeCluster({ 'approval-teardown': null });
+  const events = [];
+  let pendingReads = 0;
+  let seenSkipDiagnostics = null;
+  const h = harness({
+    cluster,
+    flows: {
+      async diagnostics() {
+        events.push('flow:diagnostics');
+        return 'diagnostics-passed';
+      },
+      async teardown(ctx) {
+        seenSkipDiagnostics = ctx.skipDiagnostics;
+        events.push('flow:teardown');
+        return 'edge-node-deleted';
+      },
+    },
+    deps: {
+      async slackPost(url, request) {
+        const text = JSON.parse(request.body).text;
+        if (text.includes('approval-teardown')) events.push('notify:teardown');
+        return { ok: true };
+      },
+    },
+  });
+  h.deps.client.get = async (kind, name) => {
+    if (kind === 'customrun' && name === 'cr-approval-teardown' && ++pendingReads === 2) {
+      cluster.setGate('approval-teardown', 'True');
+    }
+    return cluster.get(kind, name);
+  };
+
+  const outcome = await main(environment(directory, { ...slackEnv }), h.deps);
+  assert.equal(outcome, 'edge-node-deleted');
+  assert.deepEqual(events, ['flow:diagnostics', 'notify:teardown', 'flow:teardown']);
+  assert.equal(seenSkipDiagnostics, true);
+
+  // Even when SKIP_TEARDOWN is true, post-test MPL diagnostics run while teardown is skipped.
+  const skipDir = await mkdtemp(join(tmpdir(), 'sap-session-skip-diag-'));
+  try {
+    const skipCluster = createFakeCluster({ 'approval-teardown': null });
+    const skipEvents = [];
+    let skipReads = 0;
+    const h2 = harness({
+      cluster: skipCluster,
+      flows: {
+        async diagnostics() {
+          skipEvents.push('flow:diagnostics');
+          return 'diagnostics-passed';
+        },
+        async teardown() {
+          skipEvents.push('flow:teardown');
+          return 'edge-node-deleted';
+        },
+      },
+    });
+    h2.deps.client.get = async (kind, name) => {
+      if (kind === 'customrun' && name === 'cr-approval-teardown' && ++skipReads === 2) {
+        skipCluster.setGate('approval-teardown', 'False');
+      }
+      return skipCluster.get(kind, name);
+    };
+
+    const skipOutcome = await main(environment(skipDir, { SKIP_TEARDOWN: 'true' }), h2.deps);
+    assert.equal(skipOutcome, 'deployed');
+    assert.deepEqual(skipEvents, ['flow:diagnostics']);
+  } finally {
+    await rm(skipDir, { recursive: true, force: true });
+  }
+}));

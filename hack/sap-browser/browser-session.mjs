@@ -17,7 +17,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { inClusterClient } from './cluster-reader.mjs';
 import { fetchElmCli, runElmInit } from './elm-cli.mjs';
-import { runDeployFlow, runTeardownFlow, runUpgradeFlow } from './elm-flow.mjs';
+import { runDeployFlow, runDiagnosticsFlow, runTeardownFlow, runUpgradeFlow } from './elm-flow.mjs';
 import { contextPassword, elmPages, isAutoVersionSpec } from './elm-pages.mjs';
 import { SetupError } from './inputs.mjs';
 import { isPages } from './is-pages.mjs';
@@ -275,7 +275,13 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
     loginPollMs,
     loginRetryDelayMs = 1000,
   } = deps;
-  const flows = { deploy: runDeployFlow, upgrade: runUpgradeFlow, teardown: runTeardownFlow, ...deps.flows };
+  const flows = {
+    deploy: runDeployFlow,
+    upgrade: runUpgradeFlow,
+    diagnostics: deps.flows ? undefined : runDiagnosticsFlow,
+    teardown: runTeardownFlow,
+    ...deps.flows,
+  };
   const client = deps.client ?? inClusterClient(options.namespace);
   const read = (kind, name) => client.get(kind, name);
   const { directory, mode, phase, clusterName, pipelineRun, pipelineRunUID, s3Prefix } = options;
@@ -354,19 +360,26 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
     }
   };
 
-  // The node this run created in ELM; teardown deletes only that node.
+  // The node(s) this run created in ELM; teardown deletes only those nodes.
+  const recordKeyFor = (nodeName = clusterName) => (
+    nodeName === clusterName
+      ? recordKey
+      : `${s3Prefix}.browser/edge-node-${nodeName}.json`
+  );
+
   const recordNode = async ({ name, elmId }) => {
-    const file = join(workDir, 'edge-node.json');
+    const file = join(workDir, `edge-node-${name}.json`);
     await writeFile(file, JSON.stringify({ name, elmId }) + '\n', { mode: 0o600 });
-    await s3.put(file, recordKey);
+    await s3.put(file, recordKeyFor(name));
   };
 
-  const readNodeRecord = async () => {
+  const readNodeRecord = async (nodeName = clusterName) => {
     if (!s3) throw new SetupError('No bucket for the Edge Node ownership record in this phase; remove the Edge Node by hand.');
-    if (!await objectExists(recordKey)) return null;
-    const file = join(workDir, 'edge-node-record.json');
+    const key = recordKeyFor(nodeName);
+    if (!await objectExists(key)) return null;
+    const file = join(workDir, `edge-node-record-${nodeName}.json`);
     await rm(file, { force: true });
-    await s3.get(recordKey, file);
+    await s3.get(key, file);
     let record;
     try {
       record = JSON.parse(await readFile(file, 'utf8'));
@@ -376,8 +389,8 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
     if (typeof record?.name !== 'string' || !['string', 'number'].includes(typeof record.elmId)) {
       throw new SetupError('The Edge Node ownership record in the bucket is not valid; continue manually.');
     }
-    // A record for another node name is not this run's record.
-    return record.name === clusterName ? record : null;
+    // A record for another node name is not this node's record.
+    return record.name === nodeName ? record : null;
   };
 
   const waitForMarker = async (key) => {
@@ -620,9 +633,11 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
       }
       await writeStatus(directory, 'automating', metadata);
     };
+    const edgeNodes = profile.edgeNodes ? profile.edgeNodes(options) : undefined;
+    const meshTask = typeof profile.meshTask === 'function' ? profile.meshTask(options) : profile.meshTask;
     const common = {
       artifactConfig: env.SAP_BROWSER_ARTIFACTS,
-      page, steps, isSteps, inputs, s3, s3Prefix, dir: workDir, waitForLogin: relogin, log,
+      page, steps, isSteps, inputs, nodes: edgeNodes, s3, s3Prefix, dir: workDir, waitForLogin: relogin, log,
       diagnosticSeconds: options.diagnosticSeconds,
       pollMs, timeoutMs: flowTimeoutMs(),
     };
@@ -697,10 +712,10 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
         timeoutMs: flowTimeoutMs(),
         clusterEdgeNodeId: options.clusterEdgeNodeId,
         leftoverPolicy: profile.leftoverPolicy,
-        meshTask: profile.meshTask,
+        meshTask,
         loadCells: () => loadCells(),
         waitForTask: (pipelineTaskName) => waitForPipeline(pipelineTaskName),
-        loadKubeconfig: () => profile.loadKubeconfig(read, options),
+        loadKubeconfig: (node) => profile.loadKubeconfig(read, options, node),
         fetchElm: (dir) => fetchElm(s3, dir, { downloadInBrowser: () => steps.downloadElmCli(page, { dir, log }) }),
         elmInit: (elmOptions) => elmInit({ ...elmOptions, log }),
         password: newPassword(),
@@ -801,6 +816,32 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
       }
 
       currentPart = 'teardown';
+      let diagnosticsCompleted = false;
+      const runPostTestDiagnostics = async () => {
+        if (!flows.diagnostics || diagnosticsCompleted) return;
+        const diagCells = await ensureCells();
+        if (!diagCells.some((cell) => cell.eic?.sharedFsStorageClass)) return;
+        log('All endpoint tests finished; running MPL diagnostics before teardown approval.');
+        await writeStatus(directory, 'automating', metadata);
+        try {
+          await returnToElm();
+          await flows.diagnostics({
+            ...common,
+            timeoutMs: flowTimeoutMs(),
+            cells: diagCells,
+            readNodeRecord,
+          });
+          diagnosticsCompleted = true;
+          log('Post-test MPL diagnostics passed; waiting for manual teardown approval.');
+        } catch (error) {
+          if (abort.signal.aborted) throw abort.signal.reason;
+          logError('Post-test MPL diagnostics failed; continuing to wait for teardown approval.');
+          logDetails(error, logError);
+        } finally {
+          await writeStatus(directory, 'waiting-for-pipeline', { ...metadata, pipelineTask: gates.teardown });
+        }
+      };
+
       await writeStatus(directory, 'waiting-for-pipeline', { ...metadata, pipelineTask: gates.teardown });
       const teardownGateState = await waitForGate(read, {
         pipelineRun,
@@ -808,7 +849,10 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
         approvalTaskName: gates.teardown,
         signal: abort.signal,
         intervalMs: waitIntervalMs,
-        onPending: options.skipTeardown ? undefined : () => notify('teardown'),
+        onPending: async () => {
+          await runPostTestDiagnostics();
+          if (!options.skipTeardown) await notify('teardown');
+        },
         onWait: () => keepAlive.tick(gates.teardown, 'waiting-for-pipeline'),
       });
 
@@ -822,6 +866,7 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
           timeoutMs: flowTimeoutMs(),
           cells: teardownCells,
           readNodeRecord,
+          skipDiagnostics: diagnosticsCompleted,
         });
         if (!flowOutcomes.teardown.includes(result)) throw new SetupError('ELM cleanup was not confirmed.');
         partOutcomes.teardown = result;
@@ -841,10 +886,10 @@ async function runSession(env, deps, profile, log, logError, partOutcomes) {
           ...common,
           clusterEdgeNodeId: options.clusterEdgeNodeId,
           leftoverPolicy: profile.leftoverPolicy,
-          meshTask: profile.meshTask,
+          meshTask,
           loadCells: () => loadCells(),
           waitForTask: (pipelineTaskName) => waitForPipeline(pipelineTaskName),
-          loadKubeconfig: () => profile.loadKubeconfig(read, options),
+          loadKubeconfig: (node) => profile.loadKubeconfig(read, options, node),
           fetchElm: (dir) => fetchElm(s3, dir, { downloadInBrowser: () => steps.downloadElmCli(page, { dir, log }) }),
           elmInit: (elmOptions) => elmInit({ ...elmOptions, log }),
           password: newPassword(),

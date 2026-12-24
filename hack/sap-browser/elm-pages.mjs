@@ -127,6 +127,9 @@ async function advanceSolutionProperties(page, eic, mainNsBox, log) {
   if (fields.some(([, value]) => !value?.trim())) {
     throw new SetupError('Missing Default Virtual Host or Default Virtual Host Key Alias.');
   }
+  if (eic.cloudConnectorVirtualHost?.trim()) {
+    fields.push(['Cloud Connector Virtual Host', eic.cloudConnectorVirtualHost.trim()]);
+  }
   const retained = async (count = fields.length) => {
     for (const [label, value] of fields.slice(0, count)) {
       const current = await virtualHostField(page, label).inputValue();
@@ -178,17 +181,20 @@ async function advanceSolutionProperties(page, eic, mainNsBox, log) {
       }
     }
   }
-  throw new SetupError('ELM did not retain Default Virtual Host and Default Virtual Host Key Alias. Check Solution Information.');
+  throw new SetupError(`ELM did not retain ${fields.map(([label]) => label).join(', ')}. Check Solution Information.`);
 }
 
 export async function resolveComboTrigger(page, arrowSelector, labelName) {
-  if (arrowSelector) {
-    const arrow = page.locator(arrowSelector);
-    if (await arrow.count() > 0) {
-      return arrow.first();
-    }
-  }
   const combobox = page.getByRole('combobox', { name: labelName }).first();
+  if (arrowSelector) {
+    const arrow = page.locator(arrowSelector).first();
+    await arrow.or(combobox).first().waitFor({ state: 'visible' }).catch(() => {});
+    if (await arrow.count() > 0) {
+      return arrow;
+    }
+  } else {
+    await combobox.waitFor({ state: 'visible' }).catch(() => {});
+  }
   // In SAP UI5 sap.m.ComboBox, clicking the <input role="combobox"> only focuses text;
   // clicking its sibling arrow icon inside the .sapMInputBase/.sapMSlt wrapper opens the popover.
   const siblingArrow = combobox
@@ -278,16 +284,31 @@ async function readListOptionTexts(list) {
   return [];
 }
 
-async function clickDropdownOption(page, { list, mode }, value, { notOfferedMessage } = {}) {
+async function clickDropdownOption(page, { list, mode }, value, { notOfferedMessage, matchPrefixToken = false } = {}) {
+  const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = matchPrefixToken ? new RegExp(`^\\s*${escapeRegExp(value)}(?:\\s|$)`) : null;
   let option;
   if (mode === 'popover') {
     option = list.getByRole('option', { name: value, exact: true })
-      .or(list.getByText(value, { exact: true }))
-      .first();
+      .or(list.getByText(value, { exact: true }));
+    if (pattern) {
+      option = option
+        .or(list.locator('[role="option"], li').filter({ hasText: pattern }))
+        .or(list.getByText(pattern));
+    }
+    option = option.first();
   } else if (mode === 'inline') {
-    option = list.getByText(value, { exact: true }).first();
+    option = list.getByText(value, { exact: true });
+    if (pattern) {
+      option = option.or(list.getByText(pattern));
+    }
+    option = option.first();
   } else {
-    option = page.getByRole('option', { name: value, exact: true }).first();
+    option = page.getByRole('option', { name: value, exact: true });
+    if (pattern) {
+      option = option.or(page.getByRole('option', { name: pattern }));
+    }
+    option = option.first();
   }
 
   if (notOfferedMessage) {
@@ -598,8 +619,8 @@ export const elmPages = {
     await table.getByText(clusterName, { exact: true }).first().click();
   },
 
-  async addEdgeNode(page, { clusterName, registry, highAvailability = false, nodePageTimeoutMs = 120000 }) {
-    await fillRegistration(page, { clusterName, highAvailability, registry });
+  async addEdgeNode(page, { clusterName, mainNamespace = 'edgelm', registry, highAvailability = false, nodePageTimeoutMs = 120000 }) {
+    await fillRegistration(page, { clusterName, mainNamespace, highAvailability, registry });
     await page.getByRole('button', { name: 'Add Edge Node', exact: true }).click();
     // ELM saves the node first and only then opens its page (#/clusters/<id>); the flow reads
     // the id from that URL
@@ -695,15 +716,28 @@ export const elmPages = {
     const deployBtn = page.getByRole('button', { name: 'Deploy Solution', exact: true });
     await deployBtn.click();
 
+    const nextBtn = page.getByRole('button', { name: 'Next Step', exact: true });
+    const propsError = page.getByText('The solution properties cannot be displayed', { exact: false }).first();
+
     // Handle solution: if provided and not empty, check if it's offered
     if (cell.eic.solution) {
-      const solutionCombo = await resolveComboTrigger(page, '[id$="--solutionsList-arrow"]', 'Solution');
-      await selectDropdownOption(page, solutionCombo, cell.eic.solution, {
-        notOfferedMessage: `Solution ${cell.eic.solution} is not offered by ELM.`,
-      });
-      // Selecting a solution loads versions and Solution Properties asynchronously,
-      // which can overwrite Deployment Name and only then reveals Next Step.
-      await page.getByRole('button', { name: 'Next Step', exact: true }).waitFor({ state: 'visible', timeout: 60000 });
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const solutionCombo = await resolveComboTrigger(page, '[id$="--solutionsList-arrow"]', 'Solution');
+        await selectDropdownOption(page, solutionCombo, cell.eic.solution, {
+          notOfferedMessage: `Solution ${cell.eic.solution} is not offered by ELM.`,
+        });
+        // Selecting a solution loads versions and Solution Properties asynchronously.
+        // If the preselected version is incompatible with the node's Kubernetes version,
+        // ELM hides Next Step and renders an error banner instead — wait for either so
+        // version selection can still switch to a compatible version below.
+        try {
+          await nextBtn.or(propsError).first().waitFor({ state: 'visible', timeout: attempt === 1 ? 25000 : 45000 });
+          break;
+        } catch (error) {
+          if (attempt === 2 || error.name !== 'TimeoutError') throw error;
+          log?.(`Next Step not visible after selecting solution ${cell.eic.solution}; retrying selection.`);
+        }
+      }
     }
     // If solution is empty, keep the preselected solution
 
@@ -716,14 +750,28 @@ export const elmPages = {
         const offered = await readListOptionTexts(dropdown.list);
         resolvedVersions = resolveEicVersionPair(offered, cell.eic.version);
         log?.(`Resolved EIC versions for "${cell.eic.version}": install ${resolvedVersions.installVersion}, upgrade ${resolvedVersions.upgradeVersion}`);
-        await clickDropdownOption(page, dropdown, resolvedVersions.installVersion);
+        await clickDropdownOption(page, dropdown, resolvedVersions.installVersion, { matchPrefixToken: true });
       } else {
         await clickDropdownOption(page, dropdown, cell.eic.version, {
           notOfferedMessage: `EIC version ${cell.eic.version} is not offered by ELM.`,
+          matchPrefixToken: true,
         });
       }
     }
     // If version is empty, keep the preselected version
+
+    if (cell.eic.solution || cell.eic.version) {
+      try {
+        await nextBtn.waitFor({ state: 'visible', timeout: await propsError.isVisible() ? 30000 : 60000 });
+      } catch (error) {
+        if (error.name === 'TimeoutError' && await propsError.isVisible()) {
+          throw new SetupError(
+            `ELM cannot display Solution Properties for EIC version ${resolvedVersions.installVersion || 'preselected'}. Check Kubernetes version compatibility.`,
+          );
+        }
+        throw error;
+      }
+    }
 
     // Commit the deployment name before UI5 redraws the inline namespace form.
     const deploymentName = page.getByRole('textbox', { name: 'Deployment Name', exact: true });
@@ -927,12 +975,12 @@ export const elmPages = {
         let operation = labeled?.[1].trim();
         if (!labeled) {
           const columns = rowText.slice(versionMatch.index + versionMatch[0].length);
-          operation = columns.match(/\b(Initial|Prepared|Successful|In Progress|Failed)\b/i)?.[1];
+          operation = columns.match(/\b(Initial|Prepared|Successful|In Progress|Running|Failed)\b/i)?.[1];
           // Older ELM layouts expose only the initial preparation state.
           if (!operation && (runtime === 'Initial' || runtime === 'Prepared')) operation = runtime;
         }
         // A matching row with no operation yet must never trigger a second deployment.
-        if (!operation || operation === 'Running') return undefined;
+        if (!operation) return undefined;
         return { operation, status: runtime ?? operation, version: versionMatch[1] };
       }
     }
@@ -1087,18 +1135,48 @@ export const elmPages = {
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
   },
 
-  async removeEdgeNode(page, { clusterName, listUrl, pollMs = 5000, timeoutMs = 120000 }) {
-    await page.getByRole('button', { name: 'Remove', exact: true }).click();
-    const name = page.getByRole('textbox', { name: /^Edge Node Name[\s:*]*$/i });
-    const dialog = page.locator('dialog, [role="dialog"], [role="alertdialog"], .sapMDialog').filter({ has: name });
+  async removeEdgeNode(page, { clusterName, listUrl, pollMs = 5000, timeoutMs = 15 * 60 * 1000 }) {
+    await page.getByRole('button', { name: 'Remove', exact: true }).first().click();
+    const nameFallback = page.getByRole('textbox', { name: /^Edge Node Name[\s:*]*$/i })
+      .or(page.getByPlaceholder(/Enter Edge Node name/i));
+    const dialog = page.locator('dialog, [role="dialog"], [role="alertdialog"], .sapMDialog')
+      .filter({ has: nameFallback })
+      .filter({ visible: true })
+      .first();
+    await dialog.waitFor({ state: 'visible', timeout: 15000 });
+    const name = dialog.getByRole('textbox', { name: /^Edge Node Name[\s:*]*$/i })
+      .or(dialog.getByPlaceholder(/Enter Edge Node name/i))
+      .first();
+    await name.click();
     await name.fill(clusterName);
-    await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
-    await dialog.waitFor({ state: 'hidden' });
+    const confirmBtn = dialog.getByRole('button', { name: 'Remove', exact: true }).first();
+    if (!(await confirmBtn.isEnabled().catch(() => false))) {
+      await name.press('Tab').catch(() => {});
+    }
+    if (!(await confirmBtn.isEnabled().catch(() => false))) {
+      await name.click();
+      await name.fill('');
+      await name.pressSequentially(clusterName, { delay: 20 });
+      await name.press('Tab').catch(() => {});
+    }
+    await confirmBtn.click();
+    await dialog.waitFor({ state: 'hidden', timeout: 30000 });
 
     const table = page.getByRole('grid', { name: 'All Edge Nodes', exact: true });
-    const deadline = Date.now() + Math.min(timeoutMs, 120000);
+    const deadline = Date.now() + Math.min(timeoutMs, 15 * 60 * 1000);
+    const isMockPage = page.url().startsWith('about:');
     do {
-      if (listUrl && page.url() !== listUrl) await page.goto(listUrl);
+      if (listUrl && page.url() !== listUrl) {
+        if (isMockPage) {
+          await page.goto(listUrl);
+        } else {
+          await page.goto(listUrl, { waitUntil: 'domcontentloaded' });
+          const visible = await table.waitFor({ state: 'visible', timeout: Math.min(5000, Math.max(1, deadline - Date.now())) }).then(() => true, () => false);
+          if (!visible) {
+            await page.reload({ waitUntil: 'domcontentloaded' });
+          }
+        }
+      }
       await table.waitFor({ state: 'visible', timeout: Math.max(1, deadline - Date.now()) });
       // A table shell without a body can appear before ELM has loaded its rows.
       await table.locator('tbody').first().waitFor({ state: 'attached', timeout: Math.max(1, deadline - Date.now()) });
